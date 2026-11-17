@@ -8,7 +8,9 @@ import (
 func TestMigrationsUpgradeAndCompatibility(t *testing.T) {
 	s, ctx := notificationETAServer(t)
 	// Reconstruct the historical schema, with an existing lab and grade.
-	notificationETAExec(t, s, ctx, `ALTER TABLE labs DROP COLUMN weight, DROP COLUMN required;
+	notificationETAExec(t, s, ctx, `ALTER TABLE labs DROP COLUMN weight, DROP COLUMN required, DROP COLUMN version;
+			ALTER TABLE entries DROP COLUMN call_version;
+			ALTER TABLE notifications DROP COLUMN call_version, DROP COLUMN discarded_at;
 		DROP TABLE schema_migrations;
 		DROP TABLE subject_groups;
 		INSERT INTO labs(id,subject_id,group_id,number,name) VALUES(1,1,1,1,'Historical lab');
@@ -40,8 +42,8 @@ func TestMigrationsUpgradeAndCompatibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 2)
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM labs WHERE weight=0.123456789123456789 AND NOT required", 1)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 4)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM labs WHERE weight=0.123456789123456789 AND NOT required AND version=1", 1)
 	// An old binary can still run its baseline and INSERT without new columns.
 	baseline, err := files.ReadFile("schema.sql")
 	if err != nil {
@@ -49,10 +51,15 @@ func TestMigrationsUpgradeAndCompatibility(t *testing.T) {
 	}
 	notificationETAExec(t, s, ctx, string(baseline))
 	notificationETAExec(t, s, ctx, `INSERT INTO labs(id,subject_id,group_id,number,name) VALUES(2,1,1,2,'Old binary')`)
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM labs WHERE id=2 AND weight=1 AND required", 1)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM labs WHERE id=2 AND weight=1 AND required AND version=1", 1)
 	for _, invalid := range []string{"0", "-1", "1000000.0001", "'NaN'", "'Infinity'", "'-Infinity'"} {
 		if _, err := s.db.Exec(ctx, "UPDATE labs SET weight="+invalid+" WHERE id=2"); err == nil {
 			t.Fatalf("SQL accepted invalid weight %s", invalid)
+		}
+	}
+	for _, invalid := range []string{"0", "-1", "NULL"} {
+		if _, err := s.db.Exec(ctx, "UPDATE labs SET version="+invalid+" WHERE id=2"); err == nil {
+			t.Fatalf("SQL accepted invalid lab version %s", invalid)
 		}
 	}
 	if _, err := s.db.Exec(ctx, "UPDATE labs SET required=NULL WHERE id=2"); err == nil {
@@ -66,7 +73,9 @@ func TestMigrationsUpgradeAndCompatibility(t *testing.T) {
 func TestMigrationFailureIsAtomic(t *testing.T) {
 	s, ctx := notificationETAServer(t)
 	// A conflicting column forces migration failure after the baseline has run.
-	notificationETAExec(t, s, ctx, `ALTER TABLE labs DROP COLUMN weight;
+	notificationETAExec(t, s, ctx, `ALTER TABLE labs DROP COLUMN weight, DROP COLUMN version;
+		ALTER TABLE entries DROP COLUMN call_version;
+		ALTER TABLE notifications DROP COLUMN call_version, DROP COLUMN discarded_at;
 		DROP TABLE schema_migrations;
 		DROP TABLE subject_groups;
 		DROP INDEX entries_event;`)
@@ -81,5 +90,5 @@ func TestMigrationFailureIsAtomic(t *testing.T) {
 	if err := migrate(ctx, s.db); err != nil {
 		t.Fatal(err)
 	}
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 2)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 4)
 }

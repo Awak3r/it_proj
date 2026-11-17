@@ -258,6 +258,7 @@ for (const width of [320, 360, 390, 640, 1440]) {
           position: 1,
           score: 0,
           skipped: false,
+          call_version: entryState === "called" ? 1 : 0,
           called_at: entryState === "called" ? "2030-01-01T10:00:00Z" : null,
           joined_at: "2030-01-01T09:00:00Z",
         },

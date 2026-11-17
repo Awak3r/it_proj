@@ -31,6 +31,7 @@ function snapshot(): State {
     labs: [
       {
         id: 100,
+        version: 1,
         subject_id: 10,
         group_id: 1,
         number: 1,

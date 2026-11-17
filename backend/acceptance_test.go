@@ -31,6 +31,8 @@ func acceptanceServer(t *testing.T) (*server, context.Context) {
 
 func acceptanceCommand(t *testing.T, s *server, uid int64, c command, status int, keys ...string) {
 	t.Helper()
+	c = testCurrentCallVersion(t, s, c)
+	c = testCurrentLabVersion(t, s, c)
 	body, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
@@ -58,15 +60,16 @@ func acceptanceCommand(t *testing.T, s *server, uid int64, c command, status int
 }
 
 type acceptanceEntry struct {
-	ID       int64      `json:"id"`
-	EventID  int64      `json:"event_id"`
-	UserID   int64      `json:"user_id"`
-	State    string     `json:"state"`
-	Position int64      `json:"position"`
-	Score    int        `json:"score"`
-	JoinedAt time.Time  `json:"joined_at"`
-	CalledAt *time.Time `json:"called_at"`
-	EndedAt  *time.Time `json:"ended_at"`
+	CallVersion int64      `json:"call_version"`
+	ID          int64      `json:"id"`
+	EventID     int64      `json:"event_id"`
+	UserID      int64      `json:"user_id"`
+	State       string     `json:"state"`
+	Position    int64      `json:"position"`
+	Score       int        `json:"score"`
+	JoinedAt    time.Time  `json:"joined_at"`
+	CalledAt    *time.Time `json:"called_at"`
+	EndedAt     *time.Time `json:"ended_at"`
 }
 type acceptanceState struct {
 	Me struct {

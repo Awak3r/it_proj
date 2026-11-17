@@ -26,7 +26,7 @@ const unknownResult =
   "Сервер не ответил вовремя. Результат команды неизвестен. Повторите действие: повтор защищён от дублирования.";
 const savedNotUpdated =
   "Изменение сохранено, но данные не обновились. Повторите обновление.";
-const finishBody = { kind: "finish", event_id: 1, id: 11 };
+const finishBody = { kind: "finish", event_id: 1, id: 11, call_version: 1 };
 
 function snapshot(): State {
   const me = {
@@ -82,6 +82,7 @@ function snapshot(): State {
         score: 0,
         skipped: false,
         called_at: "2030-01-01T10:00:00Z",
+        call_version: 1,
         joined_at: "2030-01-01T09:00:00Z",
       },
     ],
@@ -204,7 +205,7 @@ async function open(page: Page, commandMode: CommandMode = "normal") {
           if (
             command.kind !== "finish" ||
             command.event_id !== 1 ||
-            command.id !== 11
+            command.id !== 11 || command.call_version !== 1
           )
             throw new Error("Unexpected command");
           results.set(key, body);
@@ -408,7 +409,7 @@ test("state timeout reports saved-but-not-updated and online recovery removes st
   expect(await page.evaluate(() => window.commandRecovery.commits)).toBe(1);
 });
 
-test("SSE superseding state reads cannot extend the whole confirmation beyond 15 seconds", async ({
+test("SSE bursts coalesce without extending the whole confirmation beyond 15 seconds", async ({
   page,
 }) => {
   await open(page);
@@ -424,7 +425,7 @@ test("SSE superseding state reads cannot extend the whole confirmation beyond 15
     await page.clock.runFor(50);
     await expect
       .poll(() => page.evaluate(() => window.commandRecovery.stateReads))
-      .toBe(before + i + 2);
+      .toBe(before + 1);
   }
   await page.clock.runFor(2750);
   await expect(page.locator(".busy")).toHaveText("Обновляем…");
@@ -433,7 +434,7 @@ test("SSE superseding state reads cannot extend the whole confirmation beyond 15
   await expect(page.getByText(savedNotUpdated, { exact: true })).toBeVisible();
   await expect(page.getByText("Готово", { exact: true })).toHaveCount(0);
   await expect(finish(page)).toBeEnabled();
-  // Newer reads are still pending; release them without another mutation.
+  // One coalesced trailing read remains; release it without another mutation.
   await page.evaluate(() => {
     window.commandRecovery.holdState = false;
     window.commandRecovery.releaseStates();

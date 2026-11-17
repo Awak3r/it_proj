@@ -244,6 +244,7 @@ type command struct {
 	Weight      *json.Number `json:"weight"`
 	Required    *bool        `json:"required"`
 	Version     int          `json:"version"`
+	CallVersion int64        `json:"call_version"`
 	Enabled     bool         `json:"enabled"`
 	StartsAt    time.Time    `json:"starts_at"`
 	Room        string       `json:"room"`
@@ -406,8 +407,9 @@ func (s *server) execute(ctx context.Context, tx pgx.Tx, uid int64, c command) e
 		}
 		return fail("Назначения преподавателей упразднены: используйте роль преподавателя")
 	case "lab":
+		var labVersion int
 		if c.ID != 0 {
-			if e := tx.QueryRow(ctx, "SELECT subject_id,group_id FROM labs WHERE id=$1", c.ID).Scan(&c.SubjectID, &c.GroupID); e != nil {
+			if e := tx.QueryRow(ctx, "SELECT subject_id,group_id,version FROM labs WHERE id=$1 FOR UPDATE", c.ID).Scan(&c.SubjectID, &c.GroupID, &labVersion); e != nil {
 				return fail("Работа не найдена")
 			}
 		}
@@ -419,6 +421,9 @@ func (s *server) execute(ctx context.Context, tx pgx.Tx, uid int64, c command) e
 		}
 		if err := requireCurriculum(ctx, tx, c.SubjectID, c.GroupID, c.ID == 0); err != nil {
 			return err
+		}
+		if c.ID != 0 && (c.Version <= 0 || c.Version != labVersion) {
+			return conflict("Работа уже изменена. Обновите ведомость и повторите правку.")
 		}
 		if !validName(c.Name) || c.Number <= 0 {
 			return fail("Укажите номер и название работы")
@@ -434,7 +439,7 @@ func (s *server) execute(ctx context.Context, tx pgx.Tx, uid int64, c command) e
 		if c.ID == 0 {
 			return exec("INSERT INTO labs(subject_id,group_id,number,name,weight,required) VALUES($1,$2,$3,$4,COALESCE($5::numeric,1),COALESCE($6::boolean,true))", c.SubjectID, c.GroupID, c.Number, strings.TrimSpace(c.Name), weight, c.Required)
 		}
-		return exec("UPDATE labs SET number=$2,name=$3,archived=$4,weight=COALESCE($5::numeric,weight),required=COALESCE($6::boolean,required) WHERE id=$1", c.ID, c.Number, strings.TrimSpace(c.Name), c.Enabled, weight, c.Required)
+		return exec("UPDATE labs SET number=$2,name=$3,archived=$4,weight=COALESCE($5::numeric,weight),required=COALESCE($6::boolean,required),version=version+1 WHERE id=$1", c.ID, c.Number, strings.TrimSpace(c.Name), c.Enabled, weight, c.Required)
 	case "grade":
 		var group, subject int64
 		var archived bool

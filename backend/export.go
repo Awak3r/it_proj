@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"mime/multipart"
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,23 +17,27 @@ import (
 )
 
 type exportStudent struct {
-	id    int64
-	name  string
-	grade map[int64]*int // lab_id -> value (nil = absent)
+	id      int64
+	name    string
+	grade   map[int64]*int // lab_id -> value (nil = absent)
+	average *float64
+	final   *int
+	passed  int
+	total   int
 }
 
 type exportLab struct {
 	id         int64
 	number     int
 	name       string
-	weight     float64
 	weightText string
 	required   bool
 	archived   bool
 }
 
-// exportGradebook builds an .xlsx workbook for one subject+group. It mirrors the
-// server-side weighted-grading rules so the spreadsheet and the UI agree:
+// exportGradebook builds an .xlsx workbook for one subject+group. Static server
+// results use exact PostgreSQL arithmetic; separate editable Excel formulas are
+// explicitly approximate. Both apply the same grading rules:
 //   - required lab without a grade counts as 2 and blocks the final hint
 //   - optional lab without a grade is excluded entirely (weight too)
 //   - archived labs are excluded
@@ -77,7 +81,7 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 
 	var labList []exportLab
 	rows, e := tx.Query(ctx, `
-		SELECT l.id,l.number,l.name,l.weight,l.weight::text,l.required,l.archived
+		SELECT l.id,l.number,l.name,l.weight::text,l.required,l.archived
 		FROM labs l
 		WHERE l.subject_id=$1 AND l.group_id=$2 AND NOT l.archived
 		ORDER BY l.number,l.id`, subjectID, groupID)
@@ -88,7 +92,7 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 	for rows.Next() {
 		var l exportLab
 		var wt sql.NullString
-		if e := rows.Scan(&l.id, &l.number, &l.name, &l.weight, &wt, &l.required, &l.archived); e != nil {
+		if e := rows.Scan(&l.id, &l.number, &l.name, &wt, &l.required, &l.archived); e != nil {
 			rows.Close()
 			writeError(w, e)
 			return
@@ -97,6 +101,10 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 		labList = append(labList, l)
 	}
 	rows.Close()
+	if e = rows.Err(); e != nil {
+		writeError(w, e)
+		return
+	}
 
 	var studentList []exportStudent
 	rows, e = tx.Query(ctx, `
@@ -119,6 +127,10 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 		studentList = append(studentList, st)
 	}
 	rows.Close()
+	if e = rows.Err(); e != nil {
+		writeError(w, e)
+		return
+	}
 
 	rows, e = tx.Query(ctx, `
 		SELECT g.student_id,g.lab_id,g.value
@@ -147,6 +159,39 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 		}
 	}
 	rows.Close()
+	if e = rows.Err(); e != nil {
+		writeError(w, e)
+		return
+	}
+
+	rows, e = tx.Query(ctx, gradingCTE+` SELECT student_id,average,final_hint,required_passed,required_total FROM summaries WHERE subject_id=$3 AND group_id=$4`, uid, s.roots[uid], subjectID, groupID)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	for rows.Next() {
+		var id int64
+		var average *float64
+		var final *int
+		var passed, total int
+		if e = rows.Scan(&id, &average, &final, &passed, &total); e != nil {
+			rows.Close()
+			writeError(w, e)
+			return
+		}
+		if st, ok := studentByID(studentList, id); ok {
+			st.average, st.final, st.passed, st.total = average, final, passed, total
+		}
+	}
+	rows.Close()
+	if e = rows.Err(); e != nil {
+		writeError(w, e)
+		return
+	}
+	if len(labList)+7 > 16384 || len(studentList)+1 > 1048576 {
+		writeError(w, fail("Ведомость превышает лимит Excel: максимум 16377 работ и 1048575 студентов. Разделите ведомость перед экспортом"))
+		return
+	}
 
 	if e = tx.Commit(ctx); e != nil {
 		writeError(w, e)
@@ -165,113 +210,113 @@ func (s *server) exportGradebook(w http.ResponseWriter, r *http.Request, uid int
 	sheet := "Ведомость"
 	f.SetSheetName("Sheet1", sheet)
 
-	// Header row.
-	headers := []any{"Студент"}
+	// Static authoritative results do not depend on unsupported formula caches.
+	f.NewSheet("Инструкция")
+	f.SetCellStr("Инструкция", "A1", "Серверные средний и итог — точный снимок при экспорте; не меняются при редактировании Excel.")
+	f.SetCellStr("Инструкция", "A2", "Редактируйте оценки в Ведомость и нормированные веса в Веса (строка 2). Формулы Excel пересчитываются при открытии.")
+	f.SetCellStr("Инструкция", "A3", "ВНИМАНИЕ: Excel использует примерно 15 значащих цифр. Округление и очень малые относительные веса могут изменить средний/итог. Расчёт Excel приблизительный, не авторитетный, даже для обычных весов.")
+	f.SetCellStr("Инструкция", "A4", "Точные исходные веса сохранены текстом в Веса (строка 1). Строка 2: веса разделены на максимальный; слишком малые для Excel значения заменены на 0. Для точного пересчёта сохраните изменения в приложении и экспортируйте заново.")
+	instructionStyle, _ := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
+	f.SetColWidth("Инструкция", "A", "A", 110)
+	f.SetCellStyle("Инструкция", "A1", "A4", instructionStyle)
+	for row := 1; row <= 4; row++ {
+		f.SetRowHeight("Инструкция", row, 60)
+	}
+	for _, helper := range []string{"Веса", "Числитель", "Знаменатель", "Сдано"} {
+		f.NewSheet(helper)
+	}
+	maxWeight := new(big.Rat)
 	for _, l := range labList {
+		weight, _ := new(big.Rat).SetString(l.weightText)
+		if weight.Cmp(maxWeight) > 0 {
+			maxWeight.Set(weight)
+		}
+	}
+	headers := []any{"Студент"}
+	for i, l := range labList {
 		headers = append(headers, fmt.Sprintf("ЛР %d · %s", l.number, l.name))
+		col, _ := excelize.ColumnNumberToName(i + 2)
+		f.SetCellStr("Веса", col+"1", l.weightText)
+		weight, _ := new(big.Rat).SetString(l.weightText)
+		normalized, _ := new(big.Rat).Quo(weight, maxWeight).Float64()
+		// Excel does not support subnormal IEEE values.
+		if normalized < 2.2250738585072014e-308 {
+			normalized = 0
+		}
+		f.SetCellValue("Веса", col+"2", normalized)
+		if l.required {
+			f.SetCellInt("Веса", col+"3", 1)
+		} else {
+			f.SetCellInt("Веса", col+"3", 0)
+		}
 	}
-	headers = append(headers, "Средний балл", "Итог (подсказка)", "Сдано / всего")
-	for col, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(col+1, 1)
-		f.SetCellValue(sheet, cell, h)
-	}
-
-	// Style header bold.
+	f.SetCellStr("Веса", "A1", "Точные веса (текст)")
+	f.SetCellStr("Веса", "A2", "Веса Excel (изменяемые)")
+	f.SetCellStr("Веса", "A3", "Обязательность: 1/0")
+	headers = append(headers, "Средний (сервер)", "Итог (сервер)", "Сдано / всего (сервер)", "Средний (Excel, прибл.)", "Итог (Excel, прибл.)", "Сдано / всего (Excel)")
 	headerStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
-	for col := 1; col <= len(headers); col++ {
-		cell, _ := excelize.CoordinatesToCellName(col, 1)
+	avgStyle, _ := f.NewStyle(&excelize.Style{NumFmt: 2})
+	for i, h := range headers {
+		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
+		f.SetCellValue(sheet, cell, h)
 		f.SetCellStyle(sheet, cell, cell, headerStyle)
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		f.SetColWidth(sheet, col, col, 26)
 	}
-
-	// Data rows.
-	startRow := 2
 	for i, st := range studentList {
-		row := startRow + i
-		nameCell, _ := excelize.CoordinatesToCellName(1, row)
-		f.SetCellValue(sheet, nameCell, st.name)
-
-		labCol := 2
-		for _, l := range labList {
-			cell, _ := excelize.CoordinatesToCellName(labCol, row)
-			if v, ok := st.grade[l.id]; ok && v != nil {
-				f.SetCellValue(sheet, cell, *v)
-			} else {
-				f.SetCellValue(sheet, cell, "")
-			}
-			labCol++
+		row := i + 2
+		f.SetCellStr(sheet, fmt.Sprintf("A%d", row), st.name)
+		for _, helper := range []string{"Числитель", "Знаменатель", "Сдано"} {
+			f.SetCellStr(helper, fmt.Sprintf("A%d", row), st.name)
 		}
-
-		// Average formula: weighted mean over included labs.
-		// Required without grade counts as 2; optional without grade excluded.
-		avgParts := []string{"0"}
-		weightParts := []string{"0"}
-		labCol = 2
-		for _, l := range labList {
-			cell, _ := excelize.CoordinatesToCellName(labCol, row)
-			if l.required {
-				avgParts = append(avgParts, fmt.Sprintf("%s*IF(%s=\"\",2,%s)", l.weightText, cell, cell))
-				weightParts = append(weightParts, l.weightText)
-			} else {
-				avgParts = append(avgParts, fmt.Sprintf("IF(%s=\"\",0,%s*%s)", cell, cell, l.weightText))
-				weightParts = append(weightParts, fmt.Sprintf("IF(%s=\"\",0,%s)", cell, l.weightText))
+		for j, l := range labList {
+			col, _ := excelize.ColumnNumberToName(j + 2)
+			cell := fmt.Sprintf("%s%d", col, row)
+			if v := st.grade[l.id]; v != nil {
+				f.SetCellInt(sheet, cell, int64(*v))
 			}
-			labCol++
+			grade := "'Ведомость'!" + cell
+			weight := "'Веса'!" + col + "$2"
+			required := "'Веса'!" + col + "$3"
+			f.SetCellFormula("Числитель", cell, fmt.Sprintf("IF(%s=\"\",IF(%s=1,2*%s,0),%s*%s)", grade, required, weight, grade, weight))
+			f.SetCellFormula("Знаменатель", cell, fmt.Sprintf("IF(OR(%s=1,%s<>\"\"),%s,0)", required, grade, weight))
+			f.SetCellFormula("Сдано", cell, fmt.Sprintf("IF(AND(%s=1,%s<>\"\",%s>=3),1,0)", required, grade, grade))
 		}
-		avgFormula := fmt.Sprintf("IF(SUM(%s)=0,\"\",ROUND(SUM(%s)/SUM(%s),2))",
-			strings.Join(weightParts, ","), strings.Join(avgParts, ","), strings.Join(weightParts, ","))
-		avgCell, _ := excelize.CoordinatesToCellName(len(labList)+2, row)
-		f.SetCellFormula(sheet, avgCell, avgFormula)
-		avgStyle, _ := f.NewStyle(&excelize.Style{NumFmt: 2})
+		put := func(offset int, value any) string {
+			cell, _ := excelize.CoordinatesToCellName(len(labList)+offset, row)
+			if value != nil {
+				f.SetCellValue(sheet, cell, value)
+			}
+			return cell
+		}
+		avgCell := put(2, nil)
+		if st.average != nil {
+			f.SetCellValue(sheet, avgCell, *st.average)
+		}
 		f.SetCellStyle(sheet, avgCell, avgCell, avgStyle)
-
-		// Final hint: only if all required passed and denominator > 0.
-		requiredPassedParts := []string{"0"}
-		requiredTotalParts := []string{"0"}
-		labCol = 2
-		for _, l := range labList {
-			cell, _ := excelize.CoordinatesToCellName(labCol, row)
-			if l.required {
-				requiredTotalParts = append(requiredTotalParts, "1")
-				requiredPassedParts = append(requiredPassedParts, fmt.Sprintf("IF(AND(%s<>\"\",%s>=3),1,0)", cell, cell))
-			}
-			labCol++
+		final := any("Нет данных")
+		if st.final != nil {
+			final = *st.final
+		} else if st.average != nil {
+			final = "Не все обязательные работы сданы"
 		}
-		finalFormula := fmt.Sprintf(
-			`IF(AND(SUM(%s)=SUM(%s),SUM(%s)>0),ROUND(SUM(%s)/SUM(%s),0),IF(SUM(%s)=0,"Нет данных","Не все обязательные работы сданы"))`,
-			strings.Join(requiredPassedParts, ","), strings.Join(requiredTotalParts, ","),
-			strings.Join(weightParts, ","),
-			strings.Join(avgParts, ","), strings.Join(weightParts, ","),
-			strings.Join(weightParts, ","),
-		)
-		finalCell, _ := excelize.CoordinatesToCellName(len(labList)+3, row)
-		f.SetCellFormula(sheet, finalCell, finalFormula)
-
-		// Passed / total: required labs with grade >= 3 divided by required total.
-		passedParts := []string{"0"}
-		labCol = 2
-		for _, l := range labList {
-			cell, _ := excelize.CoordinatesToCellName(labCol, row)
-			if l.required {
-				passedParts = append(passedParts, fmt.Sprintf("IF(AND(%s<>\"\",%s>=3),1,0)", cell, cell))
-			}
-			labCol++
+		put(3, final)
+		put(4, fmt.Sprintf("%d / %d", st.passed, st.total))
+		lastCol, _ := excelize.ColumnNumberToName(len(labList) + 1)
+		num, den, passed, total := "0", "0", "0", "0"
+		if len(labList) > 0 {
+			rangeRef := fmt.Sprintf("B%d:%s%d", row, lastCol, row)
+			num = "SUM('Числитель'!" + rangeRef + ")"
+			den = "SUM('Знаменатель'!" + rangeRef + ")"
+			passed = "SUM('Сдано'!" + rangeRef + ")"
+			total = "SUM('Веса'!B3:" + lastCol + "3)"
 		}
-		progressFormula := fmt.Sprintf("SUM(%s)&\" / \"&SUM(%s)",
-			strings.Join(passedParts, ","), strings.Join(requiredTotalParts, ","))
-		progressCell, _ := excelize.CoordinatesToCellName(len(labList)+4, row)
-		f.SetCellFormula(sheet, progressCell, progressFormula)
+		f.SetCellFormula(sheet, put(5, nil), fmt.Sprintf("IF(%s=0,\"\",ROUND(%s/%s,2))", den, num, den))
+		f.SetCellFormula(sheet, put(6, nil), fmt.Sprintf("IF(%s=0,\"Нет данных\",IF(%s=%s,ROUND(%s/%s,0),\"Не все обязательные работы сданы\"))", den, passed, total, num, den))
+		f.SetCellFormula(sheet, put(7, nil), fmt.Sprintf("%s&\" / \"&%s", passed, total))
 	}
-
-	// Column widths.
-	widths := []int{26}
-	for range labList {
-		widths = append(widths, 22)
-	}
-	widths = append(widths, 14, 26, 16)
-	for col, width := range widths {
-		colName, _ := excelize.ColumnNumberToName(col + 1)
-		f.SetColWidth(sheet, colName, colName, float64(width))
-	}
+	fullCalc := true
+	f.SetCalcProps(&excelize.CalcPropsOptions{FullCalcOnLoad: &fullCalc})
 
 	if s.token == "" {
 		writeError(w, fail("Отправка недоступна: бот не настроен"))

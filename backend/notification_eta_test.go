@@ -101,8 +101,23 @@ func notificationETACount(t *testing.T, s *server, ctx context.Context, sql stri
 	}
 }
 
+// Legacy scenarios omit the visit token. Explicit nonzero probes are preserved;
+// missing-token regression tests use the raw command handler instead.
+func testCurrentCallVersion(t *testing.T, s *server, c command) command {
+	t.Helper()
+	if (c.Kind == "finish" || c.Kind == "skip") && c.CallVersion == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.db.QueryRow(ctx, "SELECT COALESCE((SELECT call_version FROM entries WHERE id=$1 AND event_id=$2),0)", c.ID, c.EventID).Scan(&c.CallVersion); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
 func notificationETACommand(t *testing.T, s *server, c command) {
 	t.Helper()
+	c = testCurrentCallVersion(t, s, c)
 	body, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)

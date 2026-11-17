@@ -17,7 +17,7 @@ function snapshot(privilege: "student" | "teacher" | "root"): State {
     users: [me],
     // Retained assignments/event ownership must not grant a student controls.
     assignments: [{ teacher_id: me.id, subject_id: 1, group_id: 1 }],
-    labs: [{ id: 1, subject_id: 1, group_id: 1, number: 1, name: "Test lab", archived: false, weight: 1, required: true }],
+    labs: [{ id: 1, version: 1, subject_id: 1, group_id: 1, number: 1, name: "Test lab", archived: false, weight: 1, required: true }],
     grades: [{ student_id: me.id, lab_id: 1, value: 4, version: 1 }],
     grade_summaries: [],
     events: ["planned", "live", "random"].map((state, index) => ({
@@ -40,9 +40,9 @@ function snapshot(privilege: "student" | "teacher" | "root"): State {
       average_minutes: null,
     })),
     entries: [1, 2, 3].flatMap((event_id) => [
-      { id: event_id * 10, event_id, user_id: me.id, user_name: me.name, group_id: 1, state: "waiting", position: 2, score: 1, skipped: false, called_at: null, joined_at: "2030-01-01T09:00:00Z" },
-      { id: event_id * 10 + 1, event_id, user_id: 3002, user_name: "Other student", group_id: 1, state: "called", position: 1, score: 1, skipped: false, called_at: "2030-01-01T10:00:00Z", joined_at: "2030-01-01T09:00:00Z" },
-      { id: event_id * 10 + 2, event_id, user_id: 3003, user_name: "Historical participant", group_id: 1, state: "completed", position: 3, score: 1, skipped: false, called_at: "2030-01-01T10:00:00Z", joined_at: "2030-01-01T09:00:00Z" },
+      { id: event_id * 10, event_id, user_id: me.id, user_name: me.name, group_id: 1, state: "waiting", position: 2, score: 1, skipped: false, call_version: 1, called_at: null, joined_at: "2030-01-01T09:00:00Z" },
+      { id: event_id * 10 + 1, event_id, user_id: 3002, user_name: "Other student", group_id: 1, state: "called", position: 1, score: 1, skipped: false, call_version: 1, called_at: "2030-01-01T10:00:00Z", joined_at: "2030-01-01T09:00:00Z" },
+      { id: event_id * 10 + 2, event_id, user_id: 3003, user_name: "Historical participant", group_id: 1, state: "completed", position: 3, score: 1, skipped: false, call_version: 1, called_at: "2030-01-01T10:00:00Z", joined_at: "2030-01-01T09:00:00Z" },
     ]),
     audit: [{ id: 1, actor_id: 3001, action: "grade_change", at: "2030-01-01T10:00:00Z", payload: {} }],
   };

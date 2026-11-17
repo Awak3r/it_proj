@@ -179,21 +179,30 @@ func (s *server) queueCommand(ctx context.Context, tx pgx.Tx, uid int64, c comma
 		if e != nil {
 			return e
 		}
-		if e = exec("UPDATE entries SET state='called',called_at=now() WHERE id=$1", id); e != nil {
+		var callVersion int64
+		if e = tx.QueryRow(ctx, "UPDATE entries SET state='called',called_at=now(),call_version=call_version+1 WHERE id=$1 RETURNING call_version", id).Scan(&callVersion); e != nil {
 			return e
 		}
 		if e = exec("UPDATE events SET first_called=true WHERE id=$1", ev.ID); e != nil {
 			return e
 		}
 		// Each call (including after skip) has its own notification identity.
-		return exec("INSERT INTO notifications(recipient,entry_id,event_id,kind,message) SELECT $2,$3,e.id,'call-'||gen_random_uuid()::text,'Ваша очередь: '||s.name||' · '||e.name||CASE WHEN e.room='' THEN '' ELSE ' · ауд. '||e.room END FROM events e JOIN subjects s ON s.id=e.subject_id WHERE e.id=$1", ev.ID, user, id)
+		return exec("INSERT INTO notifications(recipient,entry_id,event_id,kind,message,call_version) SELECT $2,$3,e.id,'call-'||gen_random_uuid()::text,'Ваша очередь: '||s.name||' · '||e.name||CASE WHEN e.room='' THEN '' ELSE ' · ауд. '||e.room END,$4 FROM events e JOIN subjects s ON s.id=e.subject_id WHERE e.id=$1", ev.ID, user, id, callVersion)
 	case "skip", "finish":
 		if ev.State != "live" {
 			return fail("Приём не идёт")
 		}
-		// Explicit entry id prevents delayed requests from affecting a subsequent call.
-		if !exists(ctx, tx, "SELECT EXISTS(SELECT 1 FROM entries WHERE id=$1 AND event_id=$2 AND state='called')", c.ID, ev.ID) {
+		var callVersion int64
+		e = tx.QueryRow(ctx, "SELECT call_version FROM entries WHERE id=$1 AND event_id=$2 AND state='called' FOR UPDATE", c.ID, ev.ID).Scan(&callVersion)
+		if e == pgx.ErrNoRows {
 			return nil
+		}
+		if e != nil {
+			return e
+		}
+		// The same entry can be recalled after skip; its id alone is not a visit token.
+		if c.CallVersion <= 0 || c.CallVersion != callVersion {
+			return conflict("Вызов уже изменился или не указана его версия. Обновите очередь и повторите действие для текущего вызова.")
 		}
 		if c.Kind == "finish" {
 			return exec("UPDATE entries SET state='completed',ended_at=now() WHERE id=$1", c.ID)
@@ -299,8 +308,8 @@ func (s *server) nearNotifications(ctx context.Context, tx pgx.Tx) error {
 	// A committed outbox identity remains present during delivery/retries. Skip it
 	// before the unique check, which can wait on a concurrent delivery UPDATE.
 	// ON CONFLICT still protects against concurrent inserts of a new identity.
-	_, e := tx.Exec(ctx, `INSERT INTO notifications(recipient,entry_id,event_id,kind,message)
- SELECT q.user_id,q.id,q.event_id,'near','Скоро ваша очередь: '||e.name||'. Перед вами не больше двух человек.'
+	_, e := tx.Exec(ctx, `INSERT INTO notifications(recipient,entry_id,event_id,kind,message,call_version)
+ SELECT q.user_id,q.id,q.event_id,'near','Скоро ваша очередь: '||e.name||'. Перед вами не больше двух человек.',q.call_version
  FROM (SELECT *, row_number() OVER(PARTITION BY event_id ORDER BY CASE WHEN state='called' THEN 0 ELSE 1 END,position,id) AS n FROM entries WHERE state IN ('waiting','called')) q
  JOIN events e ON e.id=q.event_id WHERE q.state='waiting' AND q.n<=3 AND e.state='live' AND (e.strategy<>'random' OR e.shuffled)
   AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.entry_id=q.id AND n.kind='near') ON CONFLICT DO NOTHING`)

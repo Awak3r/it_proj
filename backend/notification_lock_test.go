@@ -20,11 +20,11 @@ func TestFR15FinishDoesNotWaitForDeliveryTransaction(t *testing.T) {
 		for _, otherEvent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/other-event=%v", stage, otherEvent), func(t *testing.T) {
 				s, ctx := notificationETAServer(t)
-				notificationETAExec(t, s, ctx, "UPDATE entries SET state='called',called_at=now() WHERE id=1")
+				notificationETAExec(t, s, ctx, "UPDATE entries SET state='called',called_at=now(),call_version=1 WHERE id=1")
 				notificationETANear(t, s, ctx)
 				eventID, entryID := int64(1), int64(1)
 				if otherEvent {
-					notificationETAExec(t, s, ctx, `INSERT INTO events(id,name,subject_id,teacher_id,starts_at,state,strategy) VALUES(2,'Other event',1,1001,now(),'live','fifo'); INSERT INTO event_groups VALUES(2,1); INSERT INTO entries(id,event_id,user_id,position,score,state,called_at) VALUES(6,2,3006,1,0,'called',now());`)
+					notificationETAExec(t, s, ctx, `INSERT INTO events(id,name,subject_id,teacher_id,starts_at,state,strategy) VALUES(2,'Other event',1,1001,now(),'live','fifo'); INSERT INTO event_groups VALUES(2,1); INSERT INTO entries(id,event_id,user_id,position,score,state,called_at,call_version) VALUES(6,2,3006,1,0,'called',now(),1);`)
 					eventID, entryID = 2, 6
 				}
 				var release func()
@@ -67,7 +67,7 @@ func TestFR15FinishDoesNotWaitForDeliveryTransaction(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				body, _ := json.Marshal(command{Kind: "finish", EventID: eventID, ID: entryID})
+				body, _ := json.Marshal(testCurrentCallVersion(t, s, command{Kind: "finish", EventID: eventID, ID: entryID}))
 				requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
 				r := httptest.NewRequest(http.MethodPost, "/api/command", bytes.NewReader(body)).WithContext(requestCtx)

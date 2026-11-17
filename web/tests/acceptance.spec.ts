@@ -24,6 +24,7 @@ function snapshot(): State {
     assignments: [{ subject_id: 1, group_id: 1, teacher_id: me.id }],
     labs: [1, 2, 3, 4].map((id) => ({
       id,
+      version: 1,
       subject_id: 1,
       group_id: 1,
       number: id,
@@ -72,6 +73,7 @@ function snapshot(): State {
         score: 2,
         skipped: false,
         called_at: "2026-11-15T10:00:00Z",
+        call_version: 1,
         joined_at: "2026-11-15T09:00:00Z",
       },
     ],
@@ -87,10 +89,11 @@ type Command =
       value: number | null;
       version: number;
     }
-  | { kind: "finish"; event_id: number; id: number }
+  | { kind: "finish"; event_id: number; id: number; call_version: number }
   | {
       kind: "lab";
       id: number;
+      version?: number;
       subject_id: number;
       group_id: number;
       number: number;
@@ -142,14 +145,17 @@ async function openApp(page: Page, state: State, rejectGrade = false) {
           (e) => e.id === command.id && e.event_id === command.event_id,
         );
         if (!entry) throw new Error("Missing synthetic entry");
+        expect(command.call_version).toBe(entry.call_version);
         entry.state = "completed";
         break;
       }
       case "lab": {
         const lab = state.labs.find((l) => l.id === command.id);
         if (command.id && !lab) throw new Error("Missing synthetic lab");
+        if (lab) expect(command.version).toBe(lab.version);
         if (lab)
           Object.assign(lab, {
+            version: lab.version + 1,
             number: command.number,
             name: command.name,
             archived: command.enabled,
@@ -162,6 +168,7 @@ async function openApp(page: Page, state: State, rejectGrade = false) {
         else
           state.labs.push({
             id: Math.max(0, ...state.labs.map((l) => l.id)) + 1,
+            version: 1,
             subject_id: command.subject_id,
             group_id: command.group_id,
             number: command.number,
@@ -290,7 +297,7 @@ test("AC17 rendering: pending and rejected grade block finish; explicit cancel r
   await expect(page.locator(".current-student")).toHaveCount(0);
   expect(commands).toEqual([
     { kind: "grade", user_id: 3001, lab_id: 1, value: 2, version: 1 },
-    { kind: "finish", event_id: 1, id: 1 },
+    { kind: "finish", event_id: 1, id: 1, call_version: 1 },
   ]);
   expect(state.grades[0].value).toBe(4);
 });
@@ -407,6 +414,7 @@ test("AC14/15/26/28 rendering: adding and archiving labs immediately updates pas
     {
       kind: "lab",
       id: 1,
+      version: 1,
       subject_id: 1,
       group_id: 1,
       number: 1,
@@ -418,6 +426,7 @@ test("AC14/15/26/28 rendering: adding and archiving labs immediately updates pas
     {
       kind: "lab",
       id: 5,
+      version: 1,
       subject_id: 1,
       group_id: 1,
       number: 5,

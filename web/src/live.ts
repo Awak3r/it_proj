@@ -3,9 +3,14 @@ import { authHeaders } from "./api";
 // fetch keeps Telegram credentials in headers: native EventSource cannot set them.
 export function startLiveUpdates(
   refresh: (force?: boolean) => Promise<boolean>,
+  needsRefresh?: () => boolean,
 ) {
   let stopped = false;
   let connected = false;
+  let stateHealthy = false;
+  const read = async (force = false) => {
+    stateHealthy = await refresh(force);
+  };
   let controller: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
@@ -15,10 +20,10 @@ export function startLiveUpdates(
     document.visibilityState !== "hidden" && tg?.isActive !== false;
   const invalidate = () => {
     if (stopped || !visible() || update) return;
-    // Coalesce bursts; force a new read so an older in-flight snapshot cannot win.
+    // Coalesce bursts; request a trailing read if a snapshot is in flight.
     update = setTimeout(() => {
       update = undefined;
-      if (!stopped && visible()) void refresh(true);
+      if (!stopped && visible()) void read(true);
     }, 50);
   };
   async function connect() {
@@ -105,7 +110,8 @@ export function startLiveUpdates(
     }
   };
   const fallback = setInterval(() => {
-    if (!connected && visible()) void refresh();
+    if ((!connected || (needsRefresh?.() ?? !stateHealthy)) && visible())
+      void read();
   }, 3000);
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("online", resume);

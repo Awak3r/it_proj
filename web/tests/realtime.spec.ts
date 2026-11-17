@@ -2,6 +2,7 @@ import { test, expect, Page } from "@playwright/test";
 import { State } from "../src/types";
 
 async function openGradebook(page: Page) {
+  await page.route("https://telegram.org/**", (route) => route.abort());
   await page.addInitScript(() => localStorage.setItem("dev-user", "2001"));
   await page.goto("/");
   await page.getByRole("button", { name: "Ведомость", exact: true }).click();

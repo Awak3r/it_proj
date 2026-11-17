@@ -25,7 +25,7 @@ import {
   Download,
   BarChart3,
 } from "lucide-react";
-import { request, devUser, authHeaders } from "./api";
+import { request, devUser, authHeaders, UnknownCommandError } from "./api";
 import { State, Event, Entry, Lab, strategies, statuses } from "./types";
 import "./style.css";
 import { useTelegramTheme } from "./theme";
@@ -50,6 +50,7 @@ type Field = {
   step?: number | "any";
 };
 type Modal = {
+  id: string;
   title: string;
   description?: string;
   fields: Field[];
@@ -102,35 +103,79 @@ function App() {
     >
   >({});
   const commandKeys = useRef(new Map<string, string>());
-  const snapshotVersion = useRef(0);
+  const snapshotHealthy = useRef(false);
+  const mutationEpoch = useRef(0);
+  const confirmations = useRef(new Map<number, (ok: boolean) => void>());
   const snapshot = useRef<
-    { promise: Promise<boolean>; pending: boolean } | undefined
+    | { promise: Promise<boolean>; dirty: boolean; invalidated: boolean }
+    | undefined
   >(undefined);
   const gradeLocks = useRef(new Set<string>());
-  async function refresh(force = false): Promise<boolean> {
-    if (!force && snapshot.current?.pending) return snapshot.current.promise;
-    const version = ++snapshotVersion.current;
-    const promise = (async () => {
+  function refresh(force = false, afterWrite = false): Promise<boolean> {
+    const running = snapshot.current;
+    if (running) {
+      // Only a write acknowledgement fences an older read. Start its fresh read
+      // immediately, rather than waiting for a potentially stalled pre-write GET.
+      if (afterWrite) {
+        running.invalidated = true;
+        snapshot.current = undefined;
+      } else {
+        running.dirty ||= force;
+        return running.promise;
+      }
+    }
+    const read = {
+      epoch: mutationEpoch.current,
+      promise: Promise.resolve(false),
+      dirty: false,
+      invalidated: false,
+    };
+    read.promise = (async () => {
       let ok = false;
       try {
         const state = await request<State>("state");
-        if (version === snapshotVersion.current) {
+        if (!read.invalidated) {
           setData(state);
+          snapshotHealthy.current = true;
           setConnectionError("");
           ok = true;
         }
       } catch (e) {
-        if (version === snapshotVersion.current)
+        if (!read.invalidated) {
+          snapshotHealthy.current = false;
           setConnectionError((e as Error).message);
+        }
       }
-      // A mutation may have started a newer read while this one was in flight.
-      // Its callers must wait for that read before releasing pending edits.
-      if (version !== snapshotVersion.current) return snapshot.current!.promise;
-      snapshot.current!.pending = false;
+      // A valid successor snapshot confirms every mutation acknowledged before
+      // it started. Invalidated reads must neither fail waiters nor publish data.
+      if (!read.invalidated) {
+        for (const [epoch, settle] of confirmations.current) {
+          if (epoch <= read.epoch) settle(ok);
+        }
+      }
+      if (snapshot.current === read) {
+        snapshot.current = undefined;
+        if (read.dirty) void refresh();
+      }
       return ok;
     })();
-    snapshot.current = { promise, pending: true };
-    return promise;
+    snapshot.current = read;
+    return read.promise;
+  }
+  function confirmSnapshot(): Promise<boolean> {
+    const epoch = ++mutationEpoch.current;
+    return new Promise<boolean>((resolve) => {
+      const settle = (ok: boolean) => {
+        clearTimeout(timeout);
+        confirmations.current.delete(epoch);
+        resolve(ok);
+      };
+      const timeout = setTimeout(() => settle(false), 15000);
+      // Register before starting the read; a later mutation can supersede that
+      // read without detaching this waiter from its own bounded deadline.
+      confirmations.current.set(epoch, settle);
+      void refresh(true, true);
+    });
   }
   useEffect(() => {
     let disposed = false;
@@ -146,7 +191,10 @@ function App() {
           setDev(c.dev_auth);
           localStorage.setItem("dev-enabled", String(c.dev_auth));
           refresh();
-          stopUpdates = startLiveUpdates(refresh);
+          stopUpdates = startLiveUpdates(
+            refresh,
+            () => !snapshotHealthy.current,
+          );
         })
         .catch(() => {
           if (disposed) return;
@@ -205,31 +253,23 @@ function App() {
       return () => clearTimeout(t);
     }
   }, [notice]);
-  async function command(c: Cmd) {
+  async function command(c: Cmd, acknowledged?: () => void) {
     const body = JSON.stringify(c);
     const key = commandKeys.current.get(body) || crypto.randomUUID();
     commandKeys.current.set(body, key);
     setBusy(true);
     setSyncing(false);
-    let refreshTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await request("command", c, key);
       commandKeys.current.delete(body);
+      acknowledged?.();
       setSyncing(true);
-      // SSE can supersede snapshots repeatedly. Bound the whole confirmation,
-      // not only each individual fetch, without accepting an older snapshot.
-      const confirmed = await Promise.race([
-        refresh(true),
-        new Promise<boolean>((resolve) => {
-          refreshTimeout = setTimeout(() => resolve(false), 15000);
-        }),
-      ]);
+      const confirmed = await confirmSnapshot();
       if (!confirmed)
         throw new Error(
           "Изменение сохранено, но данные не обновились. Повторите обновление.",
         );
     } finally {
-      clearTimeout(refreshTimeout);
       setSyncing(false);
       setBusy(false);
     }
@@ -257,22 +297,41 @@ function App() {
     fields: Field[],
     make: (v: Record<string, string>) => Cmd,
     description?: string,
-  ) =>
-    setModal({
+  ) => {
+    let retryCommand: Cmd | undefined;
+    const form: Modal = {
+      id: crypto.randomUUID(),
       title,
       fields,
       description,
       submit: async (v) => {
-        await command(make(v));
-        setNotice("Сохранено");
+        let acknowledged = false;
+        try {
+          const c = retryCommand ?? make(v);
+          retryCommand = c;
+          await command(c, () => {
+            acknowledged = true;
+            setModal((current) => (current === form ? undefined : current));
+          });
+          setNotice("Сохранено");
+        } catch (e) {
+          // The mutation is already saved: never offer another create POST.
+          if (acknowledged) setError((e as Error).message);
+          else {
+            if (!(e instanceof UnknownCommandError)) retryCommand = undefined;
+            throw e;
+          }
+        }
       },
-    });
+    };
+    setModal(form);
+  };
   if (!data)
     return (
       <div className="boot">
         <h1>LabTurn</h1>
         <p>{error || connectionError || "Загрузка…"}</p>
-        {error && (
+        {(error || connectionError) && (
           <button onClick={() => refresh()}>Попробовать ещё раз</button>
         )}
       </div>
@@ -477,12 +536,18 @@ function App() {
           type: "number",
           value:
             l?.number ||
-            data!.labs.filter(
-              (l) =>
-                l.subject_id === currentSubject &&
-                l.group_id === currentGroup &&
-                !l.archived,
-            ).length + 1,
+            // Append after the greatest active number; archived gaps stay free.
+            Math.max(
+              0,
+              ...data!.labs
+                .filter(
+                  (l) =>
+                    l.subject_id === currentSubject &&
+                    l.group_id === currentGroup &&
+                    !l.archived,
+                )
+                .map((l) => l.number),
+            ) + 1,
           required: true,
         },
         { name: "name", label: "Название", value: l?.name, required: true },
@@ -539,6 +604,7 @@ function App() {
         return {
           kind: "lab",
           id: l?.id || 0,
+          ...(l ? { version: l.version } : {}),
           subject_id: currentSubject,
           group_id: currentGroup,
           number: Number(v.number),
@@ -589,7 +655,7 @@ function App() {
         },
         key,
       );
-      if (!(await refresh(true)))
+      if (!(await confirmSnapshot()))
         throw new Error(
           "Оценка сохранена, но ведомость не обновилась. Повторите проверку.",
         );
@@ -614,7 +680,7 @@ function App() {
     setPending((p) => ({ ...p, [cell]: { ...entry, error: "" } }));
     try {
       // The previous write may have committed even when its response was lost.
-      if (!(await refresh(true)))
+      if (!(await confirmSnapshot()))
         throw new Error(
           "Не удалось обновить ведомость. Повторите отмену правки.",
         );
@@ -1656,7 +1722,13 @@ function App() {
         </div>
       )}
       {!roleScreen && modal && (
-        <FormModal modal={modal} close={() => setModal(undefined)} />
+        <FormModal
+          key={modal.id}
+          modal={modal}
+          close={() =>
+            setModal((current) => (current === modal ? undefined : current))
+          }
+        />
       )}
       {busy && (
         <div className="busy">
@@ -1682,6 +1754,9 @@ function Profile({
 }) {
   const [n, setN] = useState(me.name);
   const [g, setG] = useState(me.group_id || 0);
+  useEffect(() => {
+    setG(me.group_id || 0);
+  }, [me.group_id]);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   return (
@@ -1748,6 +1823,7 @@ function Profile({
   );
 }
 function FormModal({ modal, close }: { modal: Modal; close: () => void }) {
+  const [unknown, setUnknown] = useState(false);
   const [v, setV] = useState<Record<string, string>>(
     Object.fromEntries(
       modal.fields.map((f) => [
@@ -1821,6 +1897,7 @@ function FormModal({ modal, close }: { modal: Modal; close: () => void }) {
               await modal.submit(v);
               close();
             } catch (e) {
+              setUnknown(e instanceof UnknownCommandError);
               setErr((e as Error).message);
             } finally {
               setBusy(false);
@@ -1829,7 +1906,11 @@ function FormModal({ modal, close }: { modal: Modal; close: () => void }) {
         >
           {modal.fields.map((f) =>
             f.type === "checkboxes" ? (
-              <fieldset key={f.name} className="group-checkboxes">
+              <fieldset
+                key={f.name}
+                className="group-checkboxes"
+                disabled={busy || unknown}
+              >
                 <legend>{f.label}</legend>
                 {options(f)?.map((option) => (
                   <label key={option.value}>
@@ -1864,6 +1945,7 @@ function FormModal({ modal, close }: { modal: Modal; close: () => void }) {
                 {f.label}
                 {options(f) ? (
                   <select
+                    disabled={busy || unknown}
                     aria-label={f.label}
                     multiple={f.type === "multi"}
                     value={
@@ -1889,6 +1971,7 @@ function FormModal({ modal, close }: { modal: Modal; close: () => void }) {
                   </select>
                 ) : (
                   <input
+                    disabled={busy || unknown}
                     type={f.type || "text"}
                     min={f.min}
                     max={f.max}
@@ -2231,13 +2314,23 @@ function EventView({
                     <button
                       className="secondary"
                       disabled={busy || pending}
-                      onClick={() => command("skip", { id: current.id })}
+                      onClick={() =>
+                        command("skip", {
+                          id: current.id,
+                          call_version: current.call_version,
+                        })
+                      }
                     >
                       Пропустить
                     </button>
                     <button
                       disabled={busy || pending}
-                      onClick={() => command("finish", { id: current.id })}
+                      onClick={() =>
+                        command("finish", {
+                          id: current.id,
+                          call_version: current.call_version,
+                        })
+                      }
                     >
                       <Check size={16} /> Завершить приём
                     </button>

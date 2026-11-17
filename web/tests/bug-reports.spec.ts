@@ -28,6 +28,7 @@ function snapshot(role: "student" | "teacher" | "root" = "student"): State {
     labs: [
       {
         id: 1,
+        version: 1,
         subject_id: 1,
         group_id: 1,
         number: 1,

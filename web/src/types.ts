@@ -8,6 +8,7 @@ export type User = {
 };
 export type Lab = {
   id: number;
+  version: number;
   subject_id: number;
   group_id: number;
   number: number;
@@ -90,6 +91,7 @@ export type Entry = {
   score: number;
   skipped: boolean;
   called_at: string | null;
+  call_version: number;
   joined_at: string;
 };
 export type Assignment = {

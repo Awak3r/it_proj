@@ -49,6 +49,7 @@ function snapshot(): State {
       position: id,
       score: 0,
       skipped: false,
+      call_version: 0,
       called_at: null,
       joined_at: minutes(-60),
     })),
@@ -134,7 +135,7 @@ const scenarios: Scenario[] = [
     entries: (entries) =>
       entries.map((entry) =>
         entry.id === 1
-          ? { ...entry, state: "called", position: 99, called_at: minutes(-3) }
+          ? { ...entry, state: "called", call_version: 1, position: 99, called_at: minutes(-3) }
           : entry,
       ),
     text: "Ожидание ≈ 15 мин",
@@ -144,7 +145,7 @@ const scenarios: Scenario[] = [
     entries: (entries) =>
       entries.map((entry) =>
         entry.id === 1
-          ? { ...entry, state: "called", called_at: minutes(-90) }
+          ? { ...entry, state: "called", call_version: 1, called_at: minutes(-90) }
           : entry,
       ),
     text: "Ожидание ≈ 9 мин",
@@ -181,7 +182,7 @@ const scenarios: Scenario[] = [
     entries: (entries) =>
       entries.map((entry) =>
         entry.id === 3
-          ? { ...entry, state: "called", called_at: minutes(0) }
+          ? { ...entry, state: "called", call_version: 1, called_at: minutes(0) }
           : entry,
       ),
     position: "Вызван",

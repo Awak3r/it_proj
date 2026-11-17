@@ -1,5 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 async function login(page: Page, id: string, role: string) {
+  await page.route("https://telegram.org/**", (route) => route.abort());
   await page.addInitScript((id) => localStorage.setItem("dev-user", id), id);
   await page.goto("/");
   if (id === "1001")

@@ -31,6 +31,7 @@ function snapshot(student = false): State {
     labs: [
       {
         id: 1,
+        version: 1,
         subject_id: 1,
         group_id: 1,
         number: 1,
@@ -41,6 +42,7 @@ function snapshot(student = false): State {
       },
       {
         id: 2,
+        version: 1,
         subject_id: 1,
         group_id: 1,
         number: 2,
@@ -63,6 +65,7 @@ function snapshot(student = false): State {
 type LabCommand = {
   kind: "lab";
   id: number;
+  version?: number;
   subject_id: number;
   group_id: number;
   number: number;
@@ -109,7 +112,9 @@ async function openSynthetic(page: Page, state: State, rejectGrade = false, stud
       grade.version++;
     } else if (command.kind === "lab") {
       const lab = state.labs.find((l) => l.id === command.id);
+      if (lab) expect(command.version).toBe(lab.version);
       const metadata = {
+        version: (lab?.version ?? 0) + 1,
         subject_id: command.subject_id,
         group_id: command.group_id,
         number: command.number,
@@ -431,6 +436,7 @@ test("weighted rendering: editing weight and required updates metadata and fresh
     {
       kind: "lab",
       id: 1,
+      version: 1,
       subject_id: 1,
       group_id: 1,
       number: 1,
@@ -477,6 +483,7 @@ test("weighted rendering: renaming a high-precision required lab preserves its e
     {
       kind: "lab",
       id: 1,
+      version: 1,
       subject_id: 1,
       group_id: 1,
       number: 1,

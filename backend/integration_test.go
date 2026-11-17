@@ -58,6 +58,7 @@ func TestIntegration(t *testing.T) {
 	httpServer := httptest.NewServer(mux)
 	defer httpServer.Close()
 	call := func(user int64, c command, key string) (int, string) {
+		c = testCurrentCallVersion(t, s, c)
 		payload, _ := json.Marshal(c)
 		req, _ := http.NewRequest("POST", httpServer.URL+"/api/command", bytes.NewReader(payload))
 		req.Header.Set("X-Dev-User", fmt.Sprint(user))

@@ -36,6 +36,7 @@ function snapshot(): StatisticsState {
     labs: [
       {
         id: 11,
+        version: 1,
         subject_id: 1,
         group_id: 1,
         number: 1,
@@ -47,6 +48,7 @@ function snapshot(): StatisticsState {
       },
       {
         id: 12,
+        version: 1,
         subject_id: 1,
         group_id: 1,
         number: 2,
@@ -58,6 +60,7 @@ function snapshot(): StatisticsState {
       },
       {
         id: 21,
+        version: 1,
         subject_id: 2,
         group_id: 1,
         number: 1,
@@ -68,6 +71,7 @@ function snapshot(): StatisticsState {
       },
       {
         id: 31,
+        version: 1,
         subject_id: 1,
         group_id: 2,
         number: 1,

@@ -42,6 +42,20 @@ func gradingRequest(t *testing.T, s *server, uid int64, body []byte, status int)
 	method, path := http.MethodGet, "/api/state"
 	if body != nil {
 		method, path = http.MethodPost, "/api/command"
+		var edit struct {
+			Kind    string
+			ID      int64
+			Version int
+		}
+		if json.Unmarshal(body, &edit) == nil && edit.Kind == "lab" && edit.ID != 0 && edit.Version == 0 {
+			c := testCurrentLabVersion(t, s, command{Kind: edit.Kind, ID: edit.ID})
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(body, &fields); err != nil {
+				t.Fatal(err)
+			}
+			fields["version"], _ = json.Marshal(c.Version)
+			body, _ = json.Marshal(fields)
+		}
 	}
 	r := httptest.NewRequest(method, path, bytes.NewReader(body))
 	q := url.Values{"auth_date": {strconv.FormatInt(time.Now().Unix(), 10)}, "user": {fmt.Sprintf(`{"id":%d}`, uid)}}
@@ -213,7 +227,8 @@ func TestWeightedLabMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = s.execute(ctx, tx, 2001, command{Kind: "lab", ID: 1, Number: 1, Name: "Nonfinite", Weight: &v})
+		c := testCurrentLabVersion(t, s, command{Kind: "lab", ID: 1, Number: 1, Name: "Nonfinite", Weight: &v})
+		err = s.execute(ctx, tx, 2001, c)
 		tx.Rollback(ctx)
 		if p, ok := err.(problem); !ok || p.Code != 400 {
 			t.Fatalf("nonfinite accepted: %v", err)
