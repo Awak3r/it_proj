@@ -263,12 +263,17 @@ func waitingEntries(ctx context.Context, tx pgx.Tx, eventID, exclude int64) ([]e
 	return out, rows.Err()
 }
 func setOrder(ctx context.Context, tx pgx.Tx, items []entry) error {
-	for i, v := range items {
-		if _, e := tx.Exec(ctx, "UPDATE entries SET position=$2 WHERE id=$1", v.ID, i+1); e != nil {
-			return e
-		}
+	if len(items) == 0 {
+		return nil
 	}
-	return nil
+	ids := make([]int64, len(items))
+	for i, v := range items {
+		ids[i] = v.ID
+	}
+	_, err := tx.Exec(ctx, `UPDATE entries e SET position=q.position
+ FROM unnest($1::bigint[]) WITH ORDINALITY AS q(id,position)
+ WHERE e.id=q.id`, ids)
+	return err
 }
 func insertEntry(items []entry, v entry, ev event) []entry {
 	if ev.Strategy == "random" {
@@ -304,14 +309,29 @@ func sortEntries(items []entry, strategy string) {
 		return a.ID < b.ID
 	})
 }
+func (s *server) nearNotificationsForCommand(ctx context.Context, tx pgx.Tx, c command) error {
+	if !queueCommandKind(c.Kind) {
+		return nil
+	}
+	return s.nearNotificationsForEvent(ctx, tx, c.EventID)
+}
+
 func (s *server) nearNotifications(ctx context.Context, tx pgx.Tx) error {
+	return s.insertNearNotifications(ctx, tx, "")
+}
+
+func (s *server) nearNotificationsForEvent(ctx context.Context, tx pgx.Tx, eventID int64) error {
+	return s.insertNearNotifications(ctx, tx, " AND event_id=$1", eventID)
+}
+
+func (s *server) insertNearNotifications(ctx context.Context, tx pgx.Tx, eventFilter string, args ...any) error {
 	// A committed outbox identity remains present during delivery/retries. Skip it
 	// before the unique check, which can wait on a concurrent delivery UPDATE.
 	// ON CONFLICT still protects against concurrent inserts of a new identity.
 	_, e := tx.Exec(ctx, `INSERT INTO notifications(recipient,entry_id,event_id,kind,message,call_version)
  SELECT q.user_id,q.id,q.event_id,'near','Скоро ваша очередь: '||e.name||'. Перед вами не больше двух человек.',q.call_version
- FROM (SELECT *, row_number() OVER(PARTITION BY event_id ORDER BY CASE WHEN state='called' THEN 0 ELSE 1 END,position,id) AS n FROM entries WHERE state IN ('waiting','called')) q
+ FROM (SELECT *, row_number() OVER(PARTITION BY event_id ORDER BY CASE WHEN state='called' THEN 0 ELSE 1 END,position,id) AS n FROM entries WHERE state IN ('waiting','called')`+eventFilter+`) q
  JOIN events e ON e.id=q.event_id WHERE q.state='waiting' AND q.n<=3 AND e.state='live' AND (e.strategy<>'random' OR e.shuffled)
-  AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.entry_id=q.id AND n.kind='near') ON CONFLICT DO NOTHING`)
+  AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.entry_id=q.id AND n.kind='near') ON CONFLICT DO NOTHING`, args...)
 	return e
 }

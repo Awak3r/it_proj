@@ -56,6 +56,14 @@ func statisticsAverage(sum *big.Rat, count int64) *json.Number {
 }
 
 func readStatistics(ctx context.Context, tx pgx.Tx, uid int64, root bool) ([]gradeStatistics, []labStatistics, error) {
+	totals, err := readGradingTotals(ctx, tx, uid, root, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return readStatisticsFromTotals(ctx, tx, uid, root, nil, totals)
+}
+
+func readStatisticsFromTotals(ctx context.Context, tx pgx.Tx, uid int64, root bool, scope *stateScope, totals []gradingTotal) ([]gradeStatistics, []labStatistics, error) {
 	boards := []gradeStatistics{}
 	labs := []labStatistics{}
 	var allowed bool
@@ -68,6 +76,12 @@ func readStatistics(ctx context.Context, tx pgx.Tx, uid int64, root bool) ([]gra
 
 	// LEFT JOIN retains active labs with no roster. Count users, not the synthetic
 	// empty-join row; grades belonging to former group members do not participate.
+	filter := ""
+	args := []any{}
+	if scope != nil && scope.board() {
+		filter = " AND l.subject_id=$1 AND l.group_id=$2"
+		args = []any{scope.SubjectID, scope.GroupID}
+	}
 	rows, err := tx.Query(ctx, `SELECT l.id,l.subject_id,l.group_id,l.required,
   COUNT(u.id),COUNT(g.value),COUNT(*) FILTER (WHERE g.value>=3),
   COUNT(u.id) FILTER (WHERE g.value IS NULL),
@@ -76,8 +90,8 @@ func readStatistics(ctx context.Context, tx pgx.Tx, uid int64, root bool) ([]gra
   COALESCE(SUM(g.value),0)::bigint
  FROM labs l LEFT JOIN users u ON u.group_id=l.group_id AND NOT u.teacher
  LEFT JOIN grades g ON g.lab_id=l.id AND g.student_id=u.id
- WHERE NOT l.archived AND `+boundLab+`
- GROUP BY l.id ORDER BY l.group_id,l.subject_id,l.id`)
+ WHERE NOT l.archived AND `+boundLab+filter+`
+ GROUP BY l.id ORDER BY l.group_id,l.subject_id,l.id`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,23 +131,16 @@ func readStatistics(ctx context.Context, tx pgx.Tx, uid int64, root bool) ([]gra
 		return nil, nil, err
 	}
 
-	rows, err = tx.Query(ctx, gradingCTE+`
- SELECT subject_id,group_id,numerator::text,denominator::text,
- required_passed<required_total,final_hint IS NOT NULL FROM summaries`, uid, root)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
 	sums := make([]big.Rat, len(boards))
 	counts := make([]int64, len(boards))
-	for rows.Next() {
-		var subject, group int64
-		var numerator, denominator *string
-		var debtor, ready bool
-		if err = rows.Scan(&subject, &group, &numerator, &denominator, &debtor, &ready); err != nil {
-			return nil, nil, err
+	for _, total := range totals {
+		subject, group := total.SubjectID, total.GroupID
+		numerator, denominator := total.numerator, total.denominator
+		debtor, ready := total.RequiredPassed < total.RequiredTotal, total.FinalHint != nil
+		index, exists := indexes[boardKey{subject, group}]
+		if !exists {
+			return nil, nil, fmt.Errorf("missing statistics board for subject %d group %d", subject, group)
 		}
-		index := indexes[boardKey{subject, group}]
 		b := &boards[index]
 		if debtor {
 			b.DebtorsCount++
@@ -151,9 +158,6 @@ func readStatistics(ctx context.Context, tx pgx.Tx, uid int64, root bool) ([]gra
 		}
 		sums[index].Add(&sums[index], new(big.Rat).Quo(n, d))
 		counts[index]++
-	}
-	if err = rows.Err(); err != nil {
-		return nil, nil, err
 	}
 	for i := range boards {
 		boards[i].Average = statisticsAverage(&sums[i], counts[i])

@@ -41,9 +41,14 @@ func TestNotificationCallFreshness(t *testing.T) {
 			calls := 0
 			client := freshnessClient(&calls)
 			s.deliver(ctx, client)
-			if calls != 0 {
-				t.Fatal("obsolete call reached HTTP transport")
-			}
+			// The obsolete notice must never be delivered; a newer call notice
+			// created by a recall may legitimately ship in the same batched tick.
+			notificationETACount(t, s, ctx, "SELECT count(*) FROM notifications WHERE kind LIKE 'call-%' AND call_version IS NOT DISTINCT FROM $1::bigint AND delivered_at IS NULL", 1, func() any {
+				if action == "legacy" {
+					return nil
+				}
+				return int64(1)
+			}())
 			notificationETACount(t, s, ctx, "SELECT count(*) FROM notifications WHERE kind LIKE 'call-%' AND call_version IS NOT DISTINCT FROM $1::bigint AND discarded_at IS NOT NULL AND delivered_at IS NULL AND attempts=0", 1, func() any {
 				if action == "legacy" {
 					return nil

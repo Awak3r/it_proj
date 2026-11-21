@@ -154,7 +154,7 @@ func (s *server) auth(next func(http.ResponseWriter, *http.Request, int64)) http
 			writeJSON(w, 401, map[string]string{"error": "Откройте приложение заново через Telegram"})
 			return
 		}
-		if _, e = s.db.Exec(r.Context(), "INSERT INTO users(id) VALUES($1) ON CONFLICT DO NOTHING", id); e != nil {
+		if e = ensureStateUser(r.Context(), s.db, id); e != nil && e != pgx.ErrNoRows {
 			writeError(w, e)
 			return
 		}
@@ -172,6 +172,11 @@ func jsonRows(ctx context.Context, q queryer, sql string, args ...any) (json.Raw
 	return b, e
 }
 func (s *server) state(w http.ResponseWriter, r *http.Request, uid int64) {
+	scope, e := parseStateScope(r)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
 	ctx := r.Context()
 	tx, e := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if e != nil {
@@ -185,19 +190,34 @@ func (s *server) state(w http.ResponseWriter, r *http.Request, uid int64) {
 		writeError(w, e)
 		return
 	}
-	result := map[string]any{"me": me, "assignments": []any{}}
-	queries := map[string]string{
-		"groups":          "SELECT * FROM groups ORDER BY name",
-		"subjects":        `SELECT s.* FROM subjects s WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM subject_groups sg WHERE sg.subject_id=s.id AND sg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY s.name`,
-		"subject_groups":  `SELECT sg.* FROM subject_groups sg WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR sg.group_id=(SELECT group_id FROM users WHERE id=$1) ORDER BY sg.subject_id,sg.group_id`,
-		"users":           `SELECT u.id,u.name,CASE WHEN u.teacher THEN NULL ELSE u.group_id END AS group_id,u.teacher,u.created_at FROM users u WHERE $2 OR u.id=$1 OR u.group_id=(SELECT group_id FROM users WHERE id=$1) OR (SELECT teacher FROM users WHERE id=$1) ORDER BY u.name`,
-		"labs":            `SELECT l.*,l.weight::text AS weight_text FROM labs l WHERE ` + visibleLab + ` ORDER BY number,id`,
-		"grades":          `SELECT g.* FROM grades g JOIN labs l ON l.id=g.lab_id WHERE ` + visibleLab,
-		"grade_summaries": gradeSummariesSQL,
-		"events":          `SELECT e.*, ARRAY(SELECT group_id FROM event_groups WHERE event_id=e.id) AS group_ids, (SELECT name FROM users WHERE id=e.teacher_id) AS teacher_name, (SELECT AVG(EXTRACT(EPOCH FROM (ended_at-called_at)))/60 FROM entries WHERE event_id=e.id AND state='completed' AND called_at IS NOT NULL) AS average_minutes FROM events e WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM event_groups eg JOIN subject_groups sg ON sg.subject_id=e.subject_id AND sg.group_id=eg.group_id WHERE eg.event_id=e.id AND eg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY e.starts_at DESC`,
-		"entries":         `SELECT q.*,u.name AS user_name,u.group_id FROM entries q JOIN users u ON u.id=q.user_id JOIN events e ON e.id=q.event_id WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM event_groups eg JOIN subject_groups sg ON sg.subject_id=e.subject_id AND sg.group_id=eg.group_id WHERE eg.event_id=e.id AND eg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY q.position,q.id`,
-		"audit":           `SELECT * FROM audit WHERE $2 ORDER BY id DESC LIMIT 100`,
+	if e = s.authorizeStateScope(ctx, tx, uid, scope); e != nil {
+		writeError(w, e)
+		return
 	}
+	revision, e := readRevision(ctx, tx)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	result := map[string]any{"me": me, "assignments": []any{}, "revision": revision}
+	for _, key := range []string{"users", "labs", "grades", "grade_summaries", "grade_statistics", "lab_statistics", "events", "entries", "audit"} {
+		result[key] = []any{}
+	}
+	if scope != nil {
+		result["scope"] = scope
+	}
+	queries := map[string]string{
+		"groups":         "SELECT * FROM groups ORDER BY name",
+		"subjects":       `SELECT s.* FROM subjects s WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM subject_groups sg WHERE sg.subject_id=s.id AND sg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY s.name`,
+		"subject_groups": `SELECT sg.* FROM subject_groups sg WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR sg.group_id=(SELECT group_id FROM users WHERE id=$1) ORDER BY sg.subject_id,sg.group_id`,
+		"users":          `SELECT u.id,u.name,CASE WHEN u.teacher THEN NULL ELSE u.group_id END AS group_id,u.teacher,u.created_at FROM users u WHERE $2 OR u.id=$1 OR u.group_id=(SELECT group_id FROM users WHERE id=$1) OR (SELECT teacher FROM users WHERE id=$1) ORDER BY u.name`,
+		"labs":           `SELECT l.*,l.weight::text AS weight_text FROM labs l WHERE ` + visibleLab + ` ORDER BY number,id`,
+		"grades":         `SELECT g.* FROM grades g JOIN labs l ON l.id=g.lab_id WHERE ` + visibleLab,
+		"events":         `SELECT e.*, ARRAY(SELECT group_id FROM event_groups WHERE event_id=e.id) AS group_ids, (SELECT name FROM users WHERE id=e.teacher_id) AS teacher_name, (SELECT AVG(EXTRACT(EPOCH FROM (ended_at-called_at)))/60 FROM entries WHERE event_id=e.id AND state='completed' AND called_at IS NOT NULL) AS average_minutes FROM events e WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM event_groups eg JOIN subject_groups sg ON sg.subject_id=e.subject_id AND sg.group_id=eg.group_id WHERE eg.event_id=e.id AND eg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY e.starts_at DESC`,
+		"entries":        `SELECT q.*,u.name AS user_name,u.group_id FROM entries q JOIN users u ON u.id=q.user_id JOIN events e ON e.id=q.event_id WHERE $2 OR (SELECT teacher FROM users WHERE id=$1) OR EXISTS(SELECT 1 FROM event_groups eg JOIN subject_groups sg ON sg.subject_id=e.subject_id AND sg.group_id=eg.group_id WHERE eg.event_id=e.id AND eg.group_id=(SELECT group_id FROM users WHERE id=$1)) ORDER BY q.position,q.id`,
+		"audit":          `SELECT * FROM audit WHERE $2 ORDER BY id DESC LIMIT 100`,
+	}
+	scopeStateQueries(queries, scope)
 	for key, sql := range queries {
 		var args []any
 		if key != "groups" {
@@ -207,6 +227,12 @@ func (s *server) state(w http.ResponseWriter, r *http.Request, uid int64) {
 				args = []any{s.roots[uid]}
 			}
 		}
+		if scope != nil && key == "users" && (scope.View == "events" || scope.View == "group") {
+			args = []any{uid}
+		}
+		if scope != nil && scope.board() && (key == "users" || key == "labs" || key == "grades") {
+			args = append(args, scope.SubjectID, scope.GroupID)
+		}
 		v, err := jsonRows(ctx, tx, sql, args...)
 		if err != nil {
 			writeError(w, err)
@@ -214,13 +240,26 @@ func (s *server) state(w http.ResponseWriter, r *http.Request, uid int64) {
 		}
 		result[key] = v
 	}
-	boards, labs, e := readStatistics(ctx, tx, uid, s.roots[uid])
-	if e != nil {
-		writeError(w, e)
-		return
+	if scope == nil || scope.board() {
+		totals, err := readGradingTotals(ctx, tx, uid, s.roots[uid], scope)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		summaries := make([]gradeSummary, 0, len(totals))
+		for _, total := range totals {
+			summaries = append(summaries, total.gradeSummary)
+		}
+		result["grade_summaries"] = summaries
+		if scope == nil || scope.View == "statistics" {
+			boards, labs, err := readStatisticsFromTotals(ctx, tx, uid, s.roots[uid], scope, totals)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			result["grade_statistics"], result["lab_statistics"] = boards, labs
+		}
 	}
-	result["grade_statistics"] = boards
-	result["lab_statistics"] = labs
 	if e = tx.Commit(ctx); e != nil {
 		writeError(w, e)
 		return
@@ -280,8 +319,7 @@ func (s *server) command(w http.ResponseWriter, r *http.Request, uid int64) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	// Serialize mutations: consistent event/grade/role decisions, including same-key retries.
-	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(764291)"); e != nil {
+	if e = acquireCommandLocks(ctx, tx, uid, c, key); e != nil {
 		writeError(w, e)
 		return
 	}
@@ -304,7 +342,7 @@ func (s *server) command(w http.ResponseWriter, r *http.Request, uid int64) {
 		writeError(w, e)
 		return
 	}
-	if e = s.nearNotifications(ctx, tx); e != nil {
+	if e = s.nearNotificationsForCommand(ctx, tx, c); e != nil {
 		writeError(w, e)
 		return
 	}
@@ -313,8 +351,7 @@ func (s *server) command(w http.ResponseWriter, r *http.Request, uid int64) {
 		_, e = tx.Exec(ctx, "INSERT INTO requests(user_id,key,body_hash,response) VALUES($1,$2,$3,$4)", uid, key, hash, []byte(response))
 	}
 	if e == nil {
-		// PostgreSQL delivers NOTIFY only after commit, including to other app instances.
-		_, e = tx.Exec(ctx, "SELECT pg_notify('labturn_updates',current_schema())")
+		response, e = finishCommandRevision(ctx, tx, uid, key, commandUpdateDomain(c.Kind))
 	}
 	if e == nil {
 		e = tx.Commit(ctx)

@@ -506,7 +506,7 @@ test("committed grades keep statistics hidden until cancellation refresh succeed
     state.lab_statistics!.find((item) => item.lab_id === 11)!.average = 3.5;
     await route.fulfill({ json: { ok: true } });
   });
-  await page.route("**/api/state", async (route) => {
+  await page.route(/\/api\/state/, async (route) => {
     const requestPhase = phase;
     snapshots.push(requestPhase);
     if (requestPhase === "cancel-held") {

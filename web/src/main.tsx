@@ -30,7 +30,8 @@ import { State, Event, Entry, Lab, strategies, statuses } from "./types";
 import "./style.css";
 import { useTelegramTheme } from "./theme";
 import { startLiveUpdates } from "./live";
-import { GradeSummaryCells } from "./GradeSummaryCells";
+import { Snapshots, mergeSnapshot } from "./snapshots";
+import { GradebookTable } from "./GradebookTable";
 import { GradeStatisticsPanel } from "./GradeStatisticsPanel";
 import { StudentDirectory } from "./StudentDirectory";
 import { DirectoryList } from "./DirectoryList";
@@ -103,80 +104,15 @@ function App() {
     >
   >({});
   const commandKeys = useRef(new Map<string, string>());
-  const snapshotHealthy = useRef(false);
-  const mutationEpoch = useRef(0);
-  const confirmations = useRef(new Map<number, (ok: boolean) => void>());
-  const snapshot = useRef<
-    | { promise: Promise<boolean>; dirty: boolean; invalidated: boolean }
-    | undefined
-  >(undefined);
   const gradeLocks = useRef(new Set<string>());
-  function refresh(force = false, afterWrite = false): Promise<boolean> {
-    const running = snapshot.current;
-    if (running) {
-      // Only a write acknowledgement fences an older read. Start its fresh read
-      // immediately, rather than waiting for a potentially stalled pre-write GET.
-      if (afterWrite) {
-        running.invalidated = true;
-        snapshot.current = undefined;
-      } else {
-        running.dirty ||= force;
-        return running.promise;
-      }
-    }
-    const read = {
-      epoch: mutationEpoch.current,
-      promise: Promise.resolve(false),
-      dirty: false,
-      invalidated: false,
-    };
-    read.promise = (async () => {
-      let ok = false;
-      try {
-        const state = await request<State>("state");
-        if (!read.invalidated) {
-          setData(state);
-          snapshotHealthy.current = true;
-          setConnectionError("");
-          ok = true;
-        }
-      } catch (e) {
-        if (!read.invalidated) {
-          snapshotHealthy.current = false;
-          setConnectionError((e as Error).message);
-        }
-      }
-      // A valid successor snapshot confirms every mutation acknowledged before
-      // it started. Invalidated reads must neither fail waiters nor publish data.
-      if (!read.invalidated) {
-        for (const [epoch, settle] of confirmations.current) {
-          if (epoch <= read.epoch) settle(ok);
-        }
-      }
-      if (snapshot.current === read) {
-        snapshot.current = undefined;
-        if (read.dirty) void refresh();
-      }
-      return ok;
-    })();
-    snapshot.current = read;
-    return read.promise;
-  }
-  function confirmSnapshot(): Promise<boolean> {
-    const epoch = ++mutationEpoch.current;
-    return new Promise<boolean>((resolve) => {
-      const settle = (ok: boolean) => {
-        clearTimeout(timeout);
-        confirmations.current.delete(epoch);
-        resolve(ok);
-      };
-      const timeout = setTimeout(() => settle(false), 15000);
-      // Register before starting the read; a later mutation can supersede that
-      // read without detaching this waiter from its own bounded deadline.
-      confirmations.current.set(epoch, settle);
-      void refresh(true, true);
-    });
-  }
+  const snapshotsRef = useRef<Snapshots | undefined>(undefined);
+  if (!snapshotsRef.current)
+    snapshotsRef.current = new Snapshots(
+      (state) => setData((previous) => mergeSnapshot(previous, state)),
+      (message) => setConnectionError(message),
+    );
+  const snapshots = snapshotsRef.current;
+  const refresh = snapshots.refresh;
   useEffect(() => {
     let disposed = false;
     let stopUpdates: (() => void) | undefined;
@@ -192,8 +128,8 @@ function App() {
           localStorage.setItem("dev-enabled", String(c.dev_auth));
           refresh();
           stopUpdates = startLiveUpdates(
-            refresh,
-            () => !snapshotHealthy.current,
+            (force, signal) => snapshots.invalidate(force, signal),
+            () => !snapshots.healthy,
           );
         })
         .catch(() => {
@@ -240,13 +176,47 @@ function App() {
           (link) => link.group_id === nextGroup && link.subject_id === s.id,
         ),
     );
-    setGroup(nextGroup);
-    setSubject(
-      availableSubjects.find((s) => s.id === subject)?.id ||
-        availableSubjects[0]?.id ||
-        0,
+    setGroup((current) => available.some((g) => g.id === current) ? current : nextGroup);
+    setSubject((current) =>
+      availableSubjects.some((s) => s.id === current) ? current : availableSubjects[0]?.id || 0,
     );
   }, [data, role, group, subject]);
+  // Each view reads only the domains it renders; a scopeless snapshot (legacy
+  // backend or test fixture) already covers every view and needs no refetch.
+  useEffect(() => {
+    if (!data) return;
+    const privileged = role !== "student" && (data.me.teacher || data.me.root);
+    let path = "state?view=events";
+    if (tab === "grades") {
+      const pool = data.groups.filter(
+        (g) => !g.archived && (privileged || g.id === data.me.group_id),
+      );
+      const gid =
+        pool.find((g) => g.id === group)?.id ||
+        pool.find((g) => g.id === data.me.group_id)?.id ||
+        pool[0]?.id ||
+        0;
+      const poolSubjects = data.subjects.filter(
+        (s) =>
+          !s.archived &&
+          (data.subject_groups ?? []).some(
+            (link) => link.group_id === gid && link.subject_id === s.id,
+          ),
+      );
+      const sid =
+        poolSubjects.find((s) => s.id === subject)?.id ||
+        poolSubjects[0]?.id ||
+        0;
+      path = `state?view=${
+        showStatistics && privileged ? "statistics" : "board"
+      }&subject_id=${sid}&group_id=${gid}`;
+    } else if (tab === "admin" && role !== "student" && data.me.root) {
+      path = "state?view=admin";
+    } else if (tab === "group" && !data.me.teacher) {
+      path = "state?view=group";
+    }
+    if (snapshots.retarget(path)) void snapshots.refresh();
+  }, [data, tab, showStatistics, group, subject, role]);
   useEffect(() => {
     if (notice) {
       const t = setTimeout(() => setNotice(""), 4000);
@@ -260,11 +230,11 @@ function App() {
     setBusy(true);
     setSyncing(false);
     try {
-      await request("command", c, key);
+      const response = await request<{ revision?: string }>("command", c, key);
       commandKeys.current.delete(body);
       acknowledged?.();
       setSyncing(true);
-      const confirmed = await confirmSnapshot();
+      const confirmed = await snapshots.confirm(response.revision);
       if (!confirmed)
         throw new Error(
           "Изменение сохранено, но данные не обновились. Повторите обновление.",
@@ -644,7 +614,7 @@ function App() {
       [cell]: { value, error: "", user, lab, version, key },
     }));
     try {
-      await request(
+      const response = await request<{ revision?: string }>(
         "command",
         {
           kind: "grade",
@@ -655,7 +625,10 @@ function App() {
         },
         key,
       );
-      if (!(await confirmSnapshot()))
+      if (!(await snapshots.confirm(response.revision, ({ scope }) =>
+        !scope || ((scope.view === "board" || scope.view === "statistics") &&
+          scope.group_id === work.group_id && scope.subject_id === work.subject_id),
+      )))
         throw new Error(
           "Оценка сохранена, но ведомость не обновилась. Повторите проверку.",
         );
@@ -680,7 +653,7 @@ function App() {
     setPending((p) => ({ ...p, [cell]: { ...entry, error: "" } }));
     try {
       // The previous write may have committed even when its response was lost.
-      if (!(await confirmSnapshot()))
+      if (!(await snapshots.confirm()))
         throw new Error(
           "Не удалось обновить ведомость. Повторите отмену правки.",
         );
@@ -1257,149 +1230,7 @@ function App() {
                     />
                   ) : (
                     <>
-                      <div className="table-wrap">
-                        <table>
-                          <thead>
-                            <tr>
-                              <th>Студент</th>
-                              {data.labs
-                                .filter(
-                                  (l) =>
-                                    l.group_id === currentGroup &&
-                                    l.subject_id === currentSubject &&
-                                    !l.archived,
-                                )
-                                .map((l) => (
-                                  <th key={l.id}>
-                                    <button
-                                      className="lab-heading"
-                                      title={l.name}
-                                      disabled={!canGrade}
-                                      onClick={() => labForm(l)}
-                                    >
-                                      ЛР {l.number}
-                                      <small>{l.name}</small>
-                                      <small className="lab-policy">
-                                        Вес: {l.weight_text ?? l.weight ?? 1} ·{" "}
-                                        {l.required === false
-                                          ? "необязательная"
-                                          : "обязательная"}
-                                      </small>
-                                    </button>
-                                  </th>
-                                ))}
-                              <th>Прогресс</th>
-                              <th>Средний балл</th>
-                              <th>Итог (подсказка)</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {data.users
-                              .filter(
-                                (u) =>
-                                  !u.teacher && u.group_id === currentGroup,
-                              )
-                              .map((u) => {
-                                const labs = data.labs.filter(
-                                  (l) =>
-                                    l.group_id === currentGroup &&
-                                    l.subject_id === currentSubject &&
-                                    !l.archived,
-                                );
-                                const done = labs.filter((l) =>
-                                  data.grades.some(
-                                    (g) =>
-                                      g.student_id === u.id &&
-                                      g.lab_id === l.id &&
-                                      (g.value || 0) >= 3,
-                                  ),
-                                ).length;
-                                return (
-                                  <tr key={u.id}>
-                                    <td>
-                                      <div className="student-name">
-                                        {u.name || "Без имени"}
-                                        {u.id === me.id && <small>вы</small>}
-                                      </div>
-                                    </td>
-                                    {labs.map((l) => {
-                                      const grade = data.grades.find(
-                                        (g) =>
-                                          g.student_id === u.id &&
-                                          g.lab_id === l.id,
-                                      );
-                                      const p = pending[u.id + "-" + l.id];
-                                      return (
-                                        <td key={l.id}>
-                                          {canGrade ? (
-                                            <select
-                                              aria-label={`${u.name}, ЛР ${l.number}`}
-                                              className={
-                                                "grade grade-" +
-                                                (p?.value ??
-                                                  grade?.value ??
-                                                  "empty")
-                                              }
-                                              disabled={!!p}
-                                              value={
-                                                p?.value ?? grade?.value ?? ""
-                                              }
-                                              onChange={(e) =>
-                                                saveGrade(
-                                                  u.id,
-                                                  l.id,
-                                                  e.target.value,
-                                                  grade?.version || 0,
-                                                )
-                                              }
-                                            >
-                                              {["", 2, 3, 4, 5].map((v) => (
-                                                <option key={v} value={v}>
-                                                  {v === "" ? "—" : v}
-                                                </option>
-                                              ))}
-                                            </select>
-                                          ) : (
-                                            <span
-                                              className={
-                                                "grade grade-" +
-                                                (grade?.value ?? "empty")
-                                              }
-                                            >
-                                              {grade?.value ?? "—"}
-                                            </span>
-                                          )}
-                                        </td>
-                                      );
-                                    })}
-                                    <td>
-                                      <div
-                                        className="progress-label"
-                                        title="Все активные работы, включая необязательные. Необязательные работы не блокируют итог."
-                                      >
-                                        {done} / {labs.length}
-                                        <small>
-                                          осталось {labs.length - done}
-                                        </small>
-                                      </div>
-                                    </td>
-                                    <GradeSummaryCells
-                                      summary={data.grade_summaries?.find(
-                                        (s) =>
-                                          s.student_id === u.id &&
-                                          s.subject_id === currentSubject &&
-                                          s.group_id === currentGroup,
-                                      )}
-                                      pending={labs.some(
-                                        (l) => !!pending[u.id + "-" + l.id],
-                                      )}
-                                    />
-                                  </tr>
-                                );
-                              })}
-                          </tbody>
-                        </table>
-                      </div>
+                      <GradebookTable data={data} group={currentGroup} subject={currentSubject} pending={pending} me={me.id} canGrade={!!canGrade} onSave={saveGrade} onEdit={labForm} />
                       {Object.entries(pending).map(([cell, p]) => (
                         <div key={cell} className={p.error ? "alert" : "info"}>
                           {p.error || "Сохраняем оценку…"}

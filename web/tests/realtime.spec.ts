@@ -6,7 +6,9 @@ async function openGradebook(page: Page) {
   await page.addInitScript(() => localStorage.setItem("dev-user", "2001"));
   await page.goto("/");
   await page.getByRole("button", { name: "Ведомость", exact: true }).click();
-  await page.getByRole("combobox", { name: /^Предмет/ }).selectOption("1");
+  const subject = page.getByRole("combobox", { name: /^Предмет/ });
+  await subject.selectOption("1");
+  await expect(subject).toHaveValue("1");
   return page.getByLabel("Анна Морозова, ЛР 2");
 }
 
@@ -92,6 +94,68 @@ test("SSE updates another open gradebook without navigation or polling", async (
     );
   } finally {
     await other.close();
+  }
+});
+
+test("real SSE refreshes only the affected view", async ({ page, context }) => {
+  await context.addInitScript(() => {
+    const original = window.setInterval.bind(window);
+    window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+      timeout === 3000 ? 0 : original(handler, timeout, ...args)) as typeof window.setInterval;
+  });
+  const events = await context.newPage();
+  const observe = (tab: Page) => {
+    let reads = 0;
+    tab.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/state") reads++;
+    });
+    return () => reads;
+  };
+  const boardReads = observe(page);
+  const eventReads = observe(events);
+  const headers = { "X-Dev-User": "2001" };
+  const command = async (data: object) => {
+    const response = await page.request.post("/api/command", {
+      headers: { ...headers, "Idempotency-Key": crypto.randomUUID() },
+      data,
+    });
+    expect(response.ok(), await response.text()).toBeTruthy();
+  };
+  const name = `SSE scope ${crypto.randomUUID()}`;
+  await events.route("https://telegram.org/**", (route) => route.abort());
+  await events.addInitScript(() => localStorage.setItem("dev-user", "2001"));
+  const connected = events.waitForResponse((r) => r.url().endsWith("/api/updates") && r.ok());
+  await events.goto("/");
+  await events.getByRole("button", { name: "События", exact: true }).click();
+  await connected;
+  const cell = await openGradebook(page);
+  await expect(cell).toBeVisible();
+  await command({ kind: "event_create", name, subject_id: 1, group_ids: [1], starts_at: new Date().toISOString(), strategy: "fifo", duration: 10 });
+  await expect(events.getByRole("heading", { name, exact: true })).toBeVisible();
+  const state: State = await (await page.request.get("/api/state?view=events", { headers })).json();
+  const event = state.events.find((event) => event.name === name)!;
+  try {
+    const beforeGrade = { board: boardReads(), events: eventReads() };
+    let started = performance.now();
+    const value = await remoteGrade(page);
+    await expect(cell).toHaveValue(value, { timeout: 2000 });
+    const gradeMs = performance.now() - started;
+    const afterGrade = { board: boardReads(), events: eventReads() };
+    expect(afterGrade.board - beforeGrade.board).toBe(1);
+    expect(afterGrade.events - beforeGrade.events).toBe(0);
+
+    const renamed = name + " updated";
+    started = performance.now();
+    await command({ kind: "event_update", event_id: event.id, name: renamed, starts_at: event.starts_at, duration: 10 });
+    await expect(events.getByRole("heading", { name: renamed, exact: true })).toBeVisible({ timeout: 2000 });
+    expect(boardReads() - afterGrade.board).toBe(0);
+    expect(eventReads() - afterGrade.events).toBe(1);
+    await test.info().attach("SSE command-to-visible timings", {
+      body: JSON.stringify({ gradeMs, queueMs: performance.now() - started }),
+      contentType: "application/json",
+    });
+  } finally {
+    await command({ kind: "event_action", event_id: event.id, action: "cancel" });
   }
 });
 

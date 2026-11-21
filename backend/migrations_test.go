@@ -42,7 +42,7 @@ func TestMigrationsUpgradeAndCompatibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 4)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 5)
 	notificationETACount(t, s, ctx, "SELECT count(*) FROM labs WHERE weight=0.123456789123456789 AND NOT required AND version=1", 1)
 	// An old binary can still run its baseline and INSERT without new columns.
 	baseline, err := files.ReadFile("schema.sql")
@@ -90,5 +90,5 @@ func TestMigrationFailureIsAtomic(t *testing.T) {
 	if err := migrate(ctx, s.db); err != nil {
 		t.Fatal(err)
 	}
-	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 4)
+	notificationETACount(t, s, ctx, "SELECT count(*) FROM schema_migrations", 5)
 }

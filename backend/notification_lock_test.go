@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -31,8 +32,10 @@ func TestFR15FinishDoesNotWaitForDeliveryTransaction(t *testing.T) {
 				if stage == "http-in-flight" {
 					s.token = "synthetic-test-token"
 					entered, unblock, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					// Batched delivery sends several notices per tick; signal once.
+					var enteredOnce sync.Once
 					client := &http.Client{Transport: notificationETATransport(func(r *http.Request) (*http.Response, error) {
-						close(entered)
+						enteredOnce.Do(func() { close(entered) })
 						select {
 						case <-unblock:
 						case <-r.Context().Done():

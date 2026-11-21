@@ -437,10 +437,19 @@ func TestIntegration(t *testing.T) {
 		}
 		readChange := func(reader *bufio.Reader) {
 			t.Helper()
-			for _, want := range []string{"event: change\n", "data: {}\n", "\n"} {
+			for _, want := range []string{"event: change\n", "data: ", "\n"} {
 				got, err := reader.ReadString('\n')
-				if err != nil || got != want {
+				if err != nil || got != want && want != "data: " {
 					t.Fatalf("stream frame %q; expected %q; error %v", got, want, err)
+				}
+				if want == "data: " {
+					payload := strings.TrimSpace(strings.TrimPrefix(got, "data: "))
+					var frame struct {
+						Revision string `json:"revision"`
+					}
+					if json.Unmarshal([]byte(payload), &frame) != nil || frame.Revision == "" {
+						t.Fatalf("change frame %q carries no revision", payload)
+					}
 				}
 			}
 		}

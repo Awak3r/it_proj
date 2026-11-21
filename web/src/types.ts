@@ -114,6 +114,8 @@ export type State = {
   events: Event[];
   entries: Entry[];
   assignments: Assignment[];
+  revision?: string;
+  scope?: { view: string; subject_id: number; group_id: number };
   audit: {
     id: number;
     actor_id: number;
