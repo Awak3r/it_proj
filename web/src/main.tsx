@@ -20,7 +20,6 @@ import {
   Shuffle,
   Users,
   X,
-  Bell,
   RefreshCw,
   Download,
   BarChart3,
@@ -35,6 +34,7 @@ import { GradebookTable } from "./GradebookTable";
 import { GradeStatisticsPanel } from "./GradeStatisticsPanel";
 import { StudentDirectory } from "./StudentDirectory";
 import { DirectoryList } from "./DirectoryList";
+import { QueueNotifications } from "./QueueNotifications";
 type Cmd = Record<string, unknown>;
 type Field = {
   name: string;
@@ -2008,16 +2008,7 @@ function EventView({
               )}
             </div>
           )}
-          {window.Telegram?.WebApp.requestWriteAccess && (
-            <button
-              className="link"
-              onClick={() =>
-                window.Telegram?.WebApp.requestWriteAccess?.(() => {})
-              }
-            >
-              <Bell size={16} /> Уведомления
-            </button>
-          )}
+          <QueueNotifications />
         </section>
       </div>
       {owner && (

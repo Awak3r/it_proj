@@ -9,6 +9,7 @@ declare global {
         onEvent?: (name: string, callback: () => void) => void;
         offEvent?: (name: string, callback: () => void) => void;
         requestWriteAccess?: (callback: (granted: boolean) => void) => void;
+        openTelegramLink?: (url: string) => void;
       };
     };
   }

@@ -82,6 +82,68 @@ async function openQueue(page: Page, state: State) {
   await expect(page.locator(".queue-position")).toBeVisible();
 }
 
+async function mockWriteAccess(page: Page, behavior: "callback" | "throws" | "unsupported") {
+  await page.addInitScript((mode) => {
+    window.Telegram = {
+      WebApp: {
+        initData: "synthetic-init-data",
+        ready() {},
+        expand() {},
+        openTelegramLink(url) { document.body.dataset.openedBot = url; },
+        requestWriteAccess: mode === "unsupported" ? undefined : (callback) => {
+          if (mode === "throws") throw new Error("WebAppMethodUnsupported");
+          window.addEventListener("mock-write-access", (event) => {
+            callback((event as CustomEvent<boolean>).detail);
+          }, { once: true });
+        },
+      },
+    };
+  }, behavior);
+}
+
+const allowMessages = (page: Page) => page.getByRole("button", { name: "Разрешить сообщения от бота" });
+const botLink = (page: Page) => page.getByRole("link", { name: "Открыть чат с ботом" });
+
+test("explains denial and allows retrying the Telegram permission request", async ({ page }) => {
+  await mockWriteAccess(page, "callback");
+  await openQueue(page, snapshot());
+  const button = allowMessages(page);
+  await button.click();
+  await expect(button).toBeDisabled();
+  await expect(page.getByRole("status")).toHaveText("Подтвердите разрешение в Telegram.");
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("mock-write-access", { detail: false })));
+  await expect(page.getByRole("status")).toContainText("Разрешение не выдано");
+  await expect(botLink(page)).toHaveAttribute("href", "https://t.me/labturn_bot");
+  await button.click();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("mock-write-access", { detail: true })));
+  await expect(page.getByRole("status")).toContainText("Бот может присылать уведомления");
+  await expect(button).toHaveCount(0);
+});
+
+for (const behavior of ["throws", "unsupported"] as const) {
+  test(`offers the bot chat when permission API ${behavior}`, async ({ page }) => {
+    await mockWriteAccess(page, behavior);
+    await openQueue(page, snapshot());
+    if (behavior === "throws") await allowMessages(page).click();
+    await expect(page.getByRole("status")).toContainText("Не удалось запросить разрешение");
+    await expect(botLink(page)).toHaveAttribute("href", "https://t.me/labturn_bot");
+  });
+}
+
+test("offers a way forward when Telegram never answers", async ({ page }) => {
+  await page.clock.install({ time: now });
+  await mockWriteAccess(page, "callback");
+  await openQueue(page, snapshot());
+  const button = allowMessages(page);
+  await button.click();
+  await expect(button).toBeDisabled();
+  await page.clock.fastForward(15000);
+  await expect(page.getByRole("status")).toContainText("Telegram пока не подтвердил разрешение");
+  await expect(button).toBeEnabled();
+  await botLink(page).click();
+  await expect(page.locator("body")).toHaveAttribute("data-opened-bot", "https://t.me/labturn_bot");
+});
+
 type Scenario = {
   name: string;
   event?: Partial<Event>;
